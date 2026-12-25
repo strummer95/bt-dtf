@@ -663,59 +663,13 @@ function btdtf_ajax_save_sheet() {
     }
 }
 
-/**
- * Server-side price for sq_in square inches, mirroring calcPrice() in the
- * builder (includes/frontend.php) and the identical price() preview in this
- * file. The add-to-cart AJAX handler used to take the customer's own POSTed
- * price at face value — anyone could submit an arbitrary low price alongside
- * a legitimate sq_inches and check out a sheet for pennies. This recomputes
- * the price from the stored tiers/sheet settings so the POSTed price is
- * never trusted.
- */
-function btdtf_calc_price($sq_in, $settings) {
-    $mode   = $settings['pricing_mode']  ?? 'flat';
-    $tiers  = $settings['pricing_tiers'] ?? [];
-    $sheets = $settings['sheet_prices']  ?? [];
-    $w      = floatval($settings['canvas_width'] ?? 22) ?: 22;
-
-    if ($mode === 'fixed' && $sheets) {
-        $len = $sq_in / $w;
-        foreach ($sheets as $sh) {
-            if ($len <= $sh['len'] + 0.001) return (float) $sh['price'];
-        }
-        $b = end($sheets);
-        return (float) $b['price'] + ($len - $b['len']) * ($b['price'] / $b['len']);
-    }
-    if (!$tiers) return $sq_in * 0.02;
-
-    if ($mode === 'graduated') {
-        $total = 0; $prev = 0;
-        foreach ($tiers as $t) {
-            $part = min($sq_in, $t['max']) - $prev;
-            if ($part > 0) $total += $part * $t['rate'];
-            if ($sq_in <= $t['max']) break;
-            $prev = $t['max'];
-        }
-        return $total;
-    }
-
-    // Flat / whole sheet: never less than a full sheet at the top of a lower tier.
-    $price = null; $floor = 0;
-    foreach ($tiers as $t) {
-        if ($sq_in <= $t['max']) { $price = $sq_in * $t['rate']; break; }
-        $floor = max($floor, $t['max'] * $t['rate']);
-    }
-    if ($price === null) { $last = end($tiers); $price = $sq_in * $last['rate']; }
-    return max($price, $floor);
-}
-
 function btdtf_ajax_add_to_cart() {
     check_ajax_referer('btgsb_nonce', 'nonce');
     if (!function_exists('WC')) wp_send_json_error('WooCommerce not active.');
     $pid = (int)get_option(BTDTF_PROD, 0);
     if (!$pid) wp_send_json_error('Gang sheet product missing — visit PS Studio settings to regenerate.');
     $settings  = get_option(BTDTF_OPT, btdtf_defaults());
-    $sq_in     = max(floatval($_POST['sq_inches'] ?? 0), floatval($settings['moq_sq_in'] ?? 0));
+    $sq_in     = floatval($_POST['sq_inches']     ?? 0);
     $height_in = floatval($_POST['height_inches']  ?? 0);
     $width_in  = floatval($_POST['width_inches']   ?? 22);
     $sheet_url = esc_url_raw($_POST['sheet_url']   ?? '');
@@ -745,6 +699,19 @@ function btdtf_ajax_add_to_cart() {
         }
         if ($clean['p']) $layout_json = wp_json_encode($clean);
     }
+    // Every real order uploads a production file first.
+    if ($sheet_url === '' && $zip_url === '') wp_send_json_error('Invalid order data.');
+    // The posted area is the customer's claim. Never bill less than what the
+    // sheet image, the layout and the design list show will be printed.
+    $png_path = $sheet_url !== '' ? btdtf_upload_path_for_url($sheet_url) : '';
+    $png_dims = ($png_path && is_readable($png_path)) ? @getimagesize($png_path) : false;
+    $sq_in = btdtf_billable_sq_in(
+        $sq_in,
+        json_decode($layout_json, true),
+        $manifest_decoded,
+        $png_dims ?: null,
+        $settings
+    );
     if ($sq_in <= 0) wp_send_json_error('Invalid order data.');
     $price = btdtf_calc_price($sq_in, $settings);
     if ($price <= 0) wp_send_json_error('Invalid order data.');
@@ -1425,6 +1392,21 @@ function btdtf_register_hooks() {
     add_filter('woocommerce_shipping_calculator_enable_postcode', '__return_true');
 
     add_filter('woocommerce_shipping_calculator_enable_country',  '__return_false');
+
+    // The gang sheet product itself is priced at $0; the price comes from the
+    // builder. Added any other way (?add-to-cart=ID, "Order again") it would
+    // check out for free, so take it back out of the cart.
+    add_action('woocommerce_check_cart_items', function () {
+        $pid = (int) get_option(BTDTF_PROD, 0);
+        if (!$pid || !function_exists('WC') || !WC()->cart) return;
+        $product = wc_get_product($pid);
+        if (!$product || (float) $product->get_price() > 0) return; // sold normally: leave it
+        foreach (WC()->cart->get_cart() as $key => $item) {
+            if ((int) $item['product_id'] !== $pid || !empty($item['btgsb_price'])) continue;
+            WC()->cart->remove_cart_item($key);
+            wc_add_notice('Please build your gang sheet with the sheet builder, then add it to your cart.', 'error');
+        }
+    });
 
     add_action('woocommerce_before_calculate_totals', function ($cart) {
         if (is_admin() && !defined('DOING_AJAX')) return;
